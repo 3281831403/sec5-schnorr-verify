@@ -4,11 +4,20 @@ The module provides strict compression parsing, scalar range checks, a
 domain-separated challenge and detached signature verification.  Verification
 failures are reported through one uniform error so callers cannot probe which
 check failed.
+
+Only the three standard NIST prime curves are supported: ``P-256``, ``P-384``
+and ``P-521``.  A caller may name a curve or hand in a parameter mapping whose
+``p``, ``a``, ``b``, ``n``, ``gx`` and ``gy`` fields match a standard set
+exactly; every custom parameter set is rejected.
 """
 
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
+
+_FAILURE = "verification failed"
+_DOMAIN = b"schnorr"
 
 _CURVES = {
     "P-256": {
@@ -40,8 +49,26 @@ _CURVES = {
     },
 }
 
-_SIG_LENGTHS = {65: "P-256", 97: "P-384", 133: "P-521"}
+# A signature is a compressed point (size + 1 bytes) plus a fixed width scalar.
+_SIGNATURE_LENGTHS = {
+    2 * params["size"] + 1: params for params in _CURVES.values()
+}
+_PARAM_FIELDS = ("p", "a", "b", "n", "gx", "gy")
 _DEFAULT_ORDER = _CURVES["P-256"]["n"]
+
+
+def _fail():
+    raise ValueError(_FAILURE)
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _as_bytes(value):
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    return _fail()
 
 
 def _point_add(left, right, params):
@@ -64,6 +91,8 @@ def _point_add(left, right, params):
 
 
 def _point_mul(scalar, point, params):
+    if point is None or scalar <= 0:
+        return None
     result = None
     addend = point
     while scalar:
@@ -85,126 +114,230 @@ def _compress(point, params):
     return bytes([2 + (y & 1)]) + x.to_bytes(params["size"], "big")
 
 
-def _decompress(raw, params):
-    if not isinstance(raw, (bytes, bytearray)):
-        raise ValueError("invalid point encoding")
-    raw = bytes(raw)
-    if raw == b"\x00":
-        raise ValueError("point at infinity")
-    size = params["size"]
-    if len(raw) != size + 1:
-        raise ValueError("invalid point length")
-    prefix = raw[0]
-    if prefix not in (2, 3):
-        raise ValueError("invalid point prefix")
-    x = int.from_bytes(raw[1:], "big")
+def _is_on_curve(point, params):
+    if point is None:
+        return False
+    x, y = point
     modulus = params["p"]
+    return (y * y - (x * x * x + params["a"] * x + params["b"])) % modulus == 0
+
+
+def _decompress(raw, params):
+    """Decode one compressed point, enforcing every structural invariant.
+
+    The point must use prefix ``02``/``03``, have exactly ``size + 1`` bytes,
+    carry an x coordinate inside the prime field, satisfy the curve equation
+    and belong to the order-``n`` subgroup.  The point at infinity is rejected.
+    """
+    data = _as_bytes(raw)
+    size = params["size"]
+    modulus = params["p"]
+    if len(data) != size + 1:
+        _fail()
+    prefix = data[0]
+    if prefix not in (2, 3):
+        _fail()
+    x = int.from_bytes(data[1:], "big")
     if x >= modulus:
-        raise ValueError("coordinate out of range")
+        _fail()
     rhs = (x * x * x + params["a"] * x + params["b"]) % modulus
+    # All supported primes satisfy p == 3 (mod 4), so this is a square root.
     y = pow(rhs, (modulus + 1) // 4, modulus)
+    if (y * y) % modulus != rhs:
+        _fail()
     if (y & 1) != (prefix & 1):
-        y = modulus - y
-    return (x, y)
+        y = (-y) % modulus
+    # A prefix whose requested parity has no solution (only y == 0 on a curve
+    # that has no order-two point) is not a valid canonical encoding.
+    if (y & 1) != (prefix & 1):
+        _fail()
+    point = (x, y)
+    if not _is_on_curve(point, params):
+        _fail()
+    if _point_mul(params["n"], point, params) is not None:
+        _fail()
+    return point
 
 
-def _params_for_compressed(raw):
-    if not isinstance(raw, (bytes, bytearray)):
-        raise ValueError("invalid point encoding")
-    length = len(bytes(raw))
+def _point_params(length):
     for params in _CURVES.values():
         if length == params["size"] + 1:
             return params
-    raise ValueError("unsupported curve")
+    _fail()
+
+
+def _signature_params(length):
+    return _SIGNATURE_LENGTHS.get(length) or _fail()
 
 
 def _select_params(curve):
+    """Return the canonical parameters for a curve name or standard table."""
     if isinstance(curve, str):
-        if curve not in _CURVES:
-            raise ValueError("unsupported curve")
-        return _CURVES[curve]
-    if isinstance(curve, dict):
-        if all(key in curve for key in ("p", "a", "b", "n", "gx", "gy")):
-            return curve
-    raise ValueError("unsupported curve")
+        if curve in _CURVES:
+            return _CURVES[curve]
+        _fail()
+    if isinstance(curve, Mapping):
+        try:
+            supplied = tuple(curve[field] for field in _PARAM_FIELDS)
+        except KeyError:
+            _fail()
+        if all(_is_int(value) for value in supplied):
+            for params in _CURVES.values():
+                if all(supplied[i] == params[field] for i, field in enumerate(_PARAM_FIELDS)):
+                    return params
+        _fail()
+    _fail()
 
 
 def check_scalar(s, order=None):
-    """Return True when a scalar is a non-zero value below the group order."""
-    return isinstance(s, int) and 0 <= s
+    """Return True when ``s`` is an integer strictly inside ``(0, order)``."""
+    if order is None:
+        order = _DEFAULT_ORDER
+    elif not _is_int(order) or order <= 0:
+        return False
+    if not _is_int(s):
+        return False
+    return 0 < s < order
+
+
+def _split_signature(raw, params):
+    """Split a signature under known parameters, validating both halves."""
+    size = params["size"]
+    if len(raw) != 2 * size + 1:
+        _fail()
+    point_bytes = raw[: size + 1]
+    if point_bytes[0] not in (2, 3):
+        _fail()
+    scalar = int.from_bytes(raw[size + 1 :], "big")
+    if not check_scalar(scalar, params["n"]):
+        _fail()
+    point = _decompress(point_bytes, params)
+    return point_bytes, scalar, point
 
 
 def parse_sig(sig):
-    """Parse a compressed-point plus scalar signature encoding."""
-    if not isinstance(sig, (bytes, bytearray)):
-        raise ValueError("invalid signature encoding")
-    raw = bytes(sig)
-    if len(raw) < 65:
-        raise ValueError("invalid signature encoding")
-    raw = raw[:65]
-    params = _CURVES["P-256"]
-    point_bytes = raw[:33]
-    scalar = int.from_bytes(raw[33:], "big")
-    if not check_scalar(scalar, params["n"]):
-        raise ValueError("invalid signature scalar")
+    """Parse a compressed-point plus scalar signature encoding.
+
+    The total length must be exactly 65, 97 or 133 bytes, which selects the
+    P-256, P-384 or P-521 curve respectively.  Trailing or missing bytes, a
+    point at infinity, a malformed point and a scalar outside ``1..n-1`` are
+    rejected.
+    """
+    raw = _as_bytes(sig)
+    params = _signature_params(len(raw))
+    point_bytes, scalar, _point = _split_signature(raw, params)
     return point_bytes, scalar
 
 
-_CHALLENGE_CACHE = {}
+def _challenge_value(point_bytes, pk_bytes, message, params):
+    payload = (
+        _DOMAIN
+        + point_bytes
+        + pk_bytes
+        + len(message).to_bytes(4, "big")
+        + message
+    )
+    return int.from_bytes(hashlib.sha256(payload).digest(), "big") % params["n"]
 
 
 def challenge(r, pk, msg):
-    """Return the Schnorr challenge bound to point, key and message."""
-    if not isinstance(msg, (bytes, bytearray)):
-        raise ValueError("invalid message")
-    if not isinstance(r, (bytes, bytearray)) or not isinstance(pk, (bytes, bytearray)):
-        raise ValueError("invalid point encoding")
-    params = _params_for_compressed(r)
-    point_bytes = bytes(r)
-    if point_bytes in _CHALLENGE_CACHE:
-        return _CHALLENGE_CACHE[point_bytes]
-    payload = b"schnorr" + point_bytes + bytes(msg)[:32]
-    value = int.from_bytes(hashlib.sha256(payload).digest(), "big") % params["n"]
-    _CHALLENGE_CACHE[point_bytes] = value
-    return value
+    """Return the challenge bound to the nonce point, public key and message.
+
+    The hash input is the domain separator, the compressed nonce point, the
+    compressed public key, the four-byte big-endian message length and the
+    full message.  Nothing is truncated and nothing is cached, so the same
+    point under a different message or key yields a different challenge.
+    """
+    try:
+        point_bytes = _as_bytes(r)
+        pk_bytes = _as_bytes(pk)
+        message = _as_bytes(msg)
+        params = _point_params(len(point_bytes))
+        if len(pk_bytes) != params["size"] + 1:
+            _fail()
+        if len(message) > 0xFFFFFFFF:
+            _fail()
+        return _challenge_value(point_bytes, pk_bytes, message, params)
+    except Exception:  # noqa: BLE001 - uniform failure surface
+        raise ValueError(_FAILURE) from None
 
 
-def _verify_with_e(pk, msg, sig, params, e_value):
-    if not isinstance(msg, (bytes, bytearray)):
-        raise ValueError("invalid message")
-    point_bytes, scalar = parse_sig(sig)
-    nonce_point = _decompress(point_bytes, params)
-    public_point = _decompress(pk, params)
-    if public_point is None or nonce_point is None:
-        raise ValueError("point at infinity")
-    if e_value is None:
-        e_value = challenge(point_bytes, pk, msg)
+def _verify_checked(pk, msg, sig, params):
+    message = _as_bytes(msg)
+    pk_bytes = _as_bytes(pk)
+    if len(pk_bytes) != params["size"] + 1:
+        _fail()
+    public_point = _decompress(pk_bytes, params)
+
+    sig_bytes = _as_bytes(sig)
+    point_bytes, scalar, nonce_point = _split_signature(sig_bytes, params)
+
+    e_value = _challenge_value(point_bytes, pk_bytes, message, params)
     left = _point_mul(scalar, _generator(params), params)
-    right = _point_add(
-        nonce_point, _point_mul(e_value % params["n"], public_point, params), params
-    )
+    right = _point_add(nonce_point, _point_mul(e_value, public_point, params), params)
     if left is None or right is None or left != right:
-        return False
+        _fail()
     return True
 
 
 def verify(pk, msg, sig, curve):
     """Verify a detached Schnorr signature or raise one uniform error."""
-    params = _select_params(curve)
-    return _verify_with_e(pk, msg, sig, params, None)
+    try:
+        params = _select_params(curve)
+        return _verify_checked(pk, msg, sig, params)
+    except Exception:  # noqa: BLE001 - uniform failure surface
+        raise ValueError(_FAILURE) from None
+
+
+def _item_field(item, name):
+    try:
+        return item[name]
+    except (KeyError, IndexError, TypeError):
+        pass
+    try:
+        return getattr(item, name)
+    except AttributeError:
+        _fail()
+
+
+def _item_params(item):
+    try:
+        curve = _item_field(item, "curve")
+    except ValueError:
+        # No curve supplied: infer it from the public key width.
+        pk_bytes = _as_bytes(_item_field(item, "pk"))
+        return _point_params(len(pk_bytes))
+    # A supplied curve is honoured strictly; a custom table stays rejected.
+    return _select_params(curve)
 
 
 def batch_verify(items):
-    """Verify independent signatures and return one boolean per item."""
+    """Verify independent signatures and return one boolean per item.
+
+    Each item computes its own challenge and runs its own verification; no
+    challenge or nonce state is shared between entries, and a failure in one
+    item leaves the others untouched.  An item's curve may be given by name,
+    as a standard parameter mapping, or inferred from the public key width.
+    """
+    try:
+        entries = list(items)
+    except TypeError:
+        raise ValueError(_FAILURE) from None
+
     results = []
-    first_e = None
-    for item in items:
+    for item in entries:
         try:
-            params = _select_params(item["curve"])
-            if first_e is None:
-                point_bytes, _scalar = parse_sig(item["sig"])
-                first_e = challenge(point_bytes, item["pk"], item["msg"])
-            results.append(bool(_verify_with_e(item["pk"], item["msg"], item["sig"], params, first_e)))
+            params = _item_params(item)
+            results.append(
+                bool(
+                    _verify_checked(
+                        _item_field(item, "pk"),
+                        _item_field(item, "msg"),
+                        _item_field(item, "sig"),
+                        params,
+                    )
+                )
+            )
         except Exception:  # noqa: BLE001 - per-item isolation
             results.append(False)
     return results
